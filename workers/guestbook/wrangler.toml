@@ -1,11 +1,17 @@
 name = "scau-know-guestbook"
 main = "src/index.ts"
 compatibility_date = "2025-01-01"
+account_id = "b8424c523a48800e8ad118d65d0bd510"
+
+routes = [
+  { pattern = "zijing.070320.xyz/api/guestbook*", zone_name = "070320.xyz" },
+  { pattern = "zijing-r2.070320.xyz/api/guestbook*", zone_name = "070320.xyz" }
+]
 
 [[d1_databases]]
 binding = "DB"
 database_name = "scau-know-guestbook"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+database_id = "cb830d92-9229-4f60-a7b2-150fc7cf9429"
 
 [vars]
 ALLOWED_ORIGINS = ""
@@ -13,11 +19,6 @@ RATE_LIMIT_PER_HOUR = "5"
 REQUIRE_MODERATION = "false"
 TURNSTILE_SITE_KEY = ""
 
-# 推荐绑定到与静态站同源的路由（取消注释并替换为你的域名，或直接在 Cloudflare 控制台配置 Worker Route）：
-# routes = [
-#   { pattern = "your-domain.com/api/guestbook*", zone_name = "your-domain.com" }
-# ]
-#
 # 敏感凭据请使用 `wrangler secret put` 写入（勿明文提交）：
 #   npx wrangler secret put ADMIN_SECRET
 #   npx wrangler secret put TURNSTILE_SECRET_KEY   # 可选：开启 Cloudflare Turnstile 人机校验
