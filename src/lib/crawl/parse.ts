@@ -56,6 +56,12 @@ export function todayCstYmd(now = new Date()): string {
   return `${y}-${m}-${d}`;
 }
 
+function isValidYmd(y: number, mo: number, d: number): boolean {
+  if (y < 2000 || y > 2100 || mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+  const dt = new Date(Date.UTC(y, mo - 1, d));
+  return dt.getUTCFullYear() === y && dt.getUTCMonth() + 1 === mo && dt.getUTCDate() === d;
+}
+
 /** 从 WebPlus URL 路径提取 /YYYY/MMDD/ -> YYYY-MM-DD */
 export function dateFromWebplusUrl(url: string): string | null {
   const m = url.match(/\/(20\d{2})\/(\d{2})(\d{2})\/c\d+a\d+\/page\./i);
@@ -63,7 +69,7 @@ export function dateFromWebplusUrl(url: string): string | null {
   const y = Number(m[1]);
   const mo = Number(m[2]);
   const d = Number(m[3]);
-  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  if (!isValidYmd(y, mo, d)) return null;
   return `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
 }
 
@@ -90,49 +96,88 @@ export function resolveListItemDate(
   const validUrl = urlDate && urlDate <= todayYmd ? urlDate : null;
   if (!validPicked) return validUrl;
   if (!validUrl) return validPicked;
-  // 若列表周边拾取的日期与 URL 归档日相差超过 45 天，说明容器块跨了条目，优先信任 URL 归档日
-  if (Math.abs(dayNumFromYmd(validPicked) - dayNumFromYmd(validUrl)) > 45) {
+  // 若列表周边拾取的日期与 URL 归档日相差超过 14 天，说明容器块跨了条目或抓到正文引用日期，优先信任 URL 归档日
+  if (Math.abs(dayNumFromYmd(validPicked) - dayNumFromYmd(validUrl)) > 14) {
     return validUrl;
   }
   return validPicked;
 }
 
-/** 从文本块中提取第一个合法日期 */
-function pickDate(block: string): string | null {
-  // 常规形态：2026-11-20 / 2026/11/20 / 2026年11月20日
-  const m = block.match(/(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})/);
+function formatYmd(y: number, mo: number, d: number): string | null {
+  if (!isValidYmd(y, mo, d)) return null;
+  return `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+}
+
+function matchDateInFragment(
+  frag: string,
+  { numericOnly = false }: { numericOnly?: boolean } = {},
+): string | null {
+  // 1) 常规数字分隔：2026-11-20 / 2026/11/20 / 2026.11.20（以及可选中文年月日）
+  const re = numericOnly
+    ? /(20\d{2})\s*[-/.]\s*(\d{1,2})\s*[-/.]\s*(\d{1,2})/
+    : /(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})/;
+  const m = frag.match(re);
   if (m) {
-    const y = Number(m[1]);
-    const mo = Number(m[2]);
-    const d = Number(m[3]);
-    if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
-      return `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-    }
+    const formatted = formatYmd(Number(m[1]), Number(m[2]), Number(m[3]));
+    if (formatted) return formatted;
   }
 
-  // 拆分形态：<p>12</p><span>2026-11</span>（日与年月分处两个标签）
-  const split = block.match(
-    /<p[^>]*>\s*(\d{1,2})\s*<\/p>[\s\S]{0,120}?(20\d{2})\s*[-/.年]\s*(\d{1,2})/,
+  // 2) 拆分形态：<p>12</p><span>2026-11</span>（日与年月分处两个标签）
+  const split = frag.match(
+    /<(?:p|span|em|i|div|b|strong)[^>]*>\s*(\d{1,2})\s*<\/(?:p|span|em|i|div|b|strong)>[\s\S]{0,120}?(20\d{2})\s*[-/.年]\s*(\d{1,2})/,
   );
   if (split) {
-    const d = Number(split[1]);
-    const y = Number(split[2]);
-    const mo = Number(split[3]);
-    if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
-      return `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-    }
+    const formatted = formatYmd(Number(split[2]), Number(split[3]), Number(split[1]));
+    if (formatted) return formatted;
   }
 
-  // 反向拆分：<span>2026-11</span> ... <p>12</p>
-  const split2 = block.match(
-    /(20\d{2})\s*[-/.年]\s*(\d{1,2})[\s\S]{0,120}?<p[^>]*>\s*(\d{1,2})\s*<\/p>/,
+  // 3) 反向拆分：<span>2026-11</span> ... <p>12</p>
+  const split2 = frag.match(
+    /(20\d{2})\s*[-/.年]\s*(\d{1,2})[\s\S]{0,120}?<(?:p|span|em|i|div|b|strong)[^>]*>\s*(\d{1,2})\s*<\/(?:p|span|em|i|div|b|strong)>/,
   );
   if (split2) {
-    const y = Number(split2[1]);
-    const mo = Number(split2[2]);
-    const d = Number(split2[3]);
-    if (mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
-      return `${y}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+    const formatted = formatYmd(Number(split2[1]), Number(split2[2]), Number(split2[3]));
+    if (formatted) return formatted;
+  }
+
+  return null;
+}
+
+/** 从列表条目文本块中提取真实发布日期（避开标题与摘要里的活动/截止/引用日期） */
+function pickDate(block: string): string | null {
+  // 1) 优先从显式日期容器 class 中取日期（支持日期被放在 <a> 内部的 <span> 中）
+  const dateClassRe =
+    /<(?:span|div|p|td|em|i|time|font|label)\b[^>]*class=['"][^'"]*\b(?:news_meta|news_date|arti_update|arti_time|pub(?:lish)?[_-]?time|date|rq|sj|time|meta)\b[^'"]*['"][^>]*>[\s\S]{0,200}?<\/(?:span|div|p|td|em|i|time|font|label)>/gi;
+  let dm: RegExpExecArray | null;
+  while ((dm = dateClassRe.exec(block))) {
+    const hit = matchDateInFragment(dm[0]);
+    if (hit) return hit;
+  }
+
+  // 2) 剥离 <a> 链接文本及常见列表摘要容器后再匹配外围日期（避免抓到正文首句「2026年10月19日下午…」）
+  const outer = block
+    .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, " ")
+    .replace(
+      /<(?:p|div|span)\b[^>]*class=['"][^'"]*\b(?:news_text|summary|desc|intro|brief|excerpt|abstract|content)\b[^'"]*['"][^>]*>[\s\S]*?<\/(?:p|div|span)>/gi,
+      " ",
+    )
+    .replace(/<a\b[^>]*>[\s\S]*?<\/a>/gi, " ");
+  const outerNumeric = matchDateInFragment(outer, { numericOnly: true });
+  if (outerNumeric) return outerNumeric;
+  const outerAny = matchDateInFragment(outer, { numericOnly: false });
+  if (outerAny) return outerAny;
+
+  // 3) 若外围完全没有日期，仅允许从 <a> 内部提取位于开头/结尾边界的纯数字日期（不匹配句子中间的「投稿截止时间2026年10月20日」）
+  const aRe = /<a\b[^>]*>([\s\S]{0,400}?)<\/a>/gi;
+  let am: RegExpExecArray | null;
+  while ((am = aRe.exec(block))) {
+    const plain = decodeText(am[1]);
+    const edgeM = plain.match(
+      /(?:^|[\s|·\-–—\[（(])(20\d{2})\s*[-/.]\s*(\d{1,2})\s*[-/.]\s*(\d{1,2})(?:$|[\s\]）)])/,
+    );
+    if (edgeM) {
+      const formatted = formatYmd(Number(edgeM[1]), Number(edgeM[2]), Number(edgeM[3]));
+      if (formatted) return formatted;
     }
   }
 
@@ -807,31 +852,75 @@ export function extractArticle(
     );
   }
 
-  // 发布时间：仅从正文之前的头部/元信息区（或明确 arti_update/publish_time class 块）提取，避免误抓正文活动/会议日期
+  // 发布时间：仅从 <meta>、明确发布日期 class 块或带「发布时间/发布日期」标签的头部元信息提取，
+  // 严禁在头部 HTML 中无标签盲搜任意日期（避免把导语日期/年份配置/页头日期当发布日）
   const todayYmd = todayCstYmd();
-  const explicitMetaBlocks: string[] = [];
-  const metaBlockRe =
-    /<(?:span|div|p|time|li)\b[^>]*class=['"][^'"]*\b(?:arti_update|arti_time|arti_metas|publish[_-]?time|news_date|time)\b[^'"]*['"][^>]*>[\s\S]{0,200}?<\/(?:span|div|p|time|li)>/gi;
-  let mbm: RegExpExecArray | null;
-  while ((mbm = metaBlockRe.exec(html))) {
-    explicitMetaBlocks.push(mbm[0]);
-  }
-  const metaTextScope = `${metaScope}\n${explicitMetaBlocks.join("\n")}`;
+  const cleanMetaScope = metaScope.replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, " ");
 
-  const dtM = metaTextScope.match(
-    /(?:发布时间|发布日期|发表时间|发表日期|上传时间|更新日期|发布于|日\s*期)[:：\s]*(?:<\/?[^>]*>\s*)*(20\d{2})[-/年.](\d{1,2})[-/月.](\d{1,2})日?\s*(?:(\d{1,2})[:：](\d{2}))?/,
+  const metaTagRe =
+    /<meta\b[^>]*(?:name=['"](?:PubDate|publishdate|pubdate)['"]|property=['"]article:published_time['"])[^>]*>/gi;
+  let metaTagDate: RegExpMatchArray | null = null;
+  let mtm: RegExpExecArray | null;
+  while ((mtm = metaTagRe.exec(metaScope))) {
+    const content = mtm[0].match(/\bcontent=['"]([^'"]+)['"]/i)?.[1];
+    if (!content) continue;
+    const hit = content.match(
+      /(20\d{2})[-/年.](\d{1,2})[-/月.](\d{1,2})日?(?:[T\s]+(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?)?/,
+    );
+    if (hit) {
+      metaTagDate = hit;
+      break;
+    }
+  }
+
+  const specificMetaBlocks: string[] = [];
+  const specificMetaRe =
+    /<(span|div|p|time|li)\b[^>]*class=['"][^'"]*\b(?:arti_update|arti_time|publish[_-]?time|pubtime|news_date|article[_-]?date|post[_-]?date)\b[^'"]*['"][^>]*>/gi;
+  let smm: RegExpExecArray | null;
+  while ((smm = specificMetaRe.exec(html))) {
+    const openEnd = smm.index + smm[0].length;
+    const close = findBalancedTagClose(html, openEnd, smm[1]);
+    specificMetaBlocks.push(
+      close
+        ? html.slice(smm.index, close.closeEnd)
+        : html.slice(smm.index, Math.min(html.length, openEnd + 240)),
+    );
+  }
+
+  const containerMetaBlocks: string[] = [];
+  const containerMetaRe =
+    /<(span|div|p|ul)\b[^>]*class=['"][^'"]*\b(?:arti_metas|article[_-]?meta|news[_-]?meta|info_meta)\b[^'"]*['"][^>]*>/gi;
+  let cmm: RegExpExecArray | null;
+  while ((cmm = containerMetaRe.exec(html))) {
+    const openEnd = cmm.index + cmm[0].length;
+    const close = findBalancedTagClose(html, openEnd, cmm[1]);
+    containerMetaBlocks.push(
+      close
+        ? html.slice(cmm.index, close.closeEnd)
+        : html.slice(cmm.index, Math.min(html.length, openEnd + 600)),
+    );
+  }
+
+  const allMetaBlocksText = `${specificMetaBlocks.join("\n")}\n${containerMetaBlocks.join("\n")}`;
+  const dtStrictInMeta = `${allMetaBlocksText}\n${cleanMetaScope}`.match(
+    /(?:发布时间|发布日期|发表时间|发表日期|上传时间|更新日期|发布于)\s*[:：]?\s*(?:<\/?[^>]*>\s*)*(20\d{2})[-/年.](\d{1,2})[-/月.](\d{1,2})日?(?:[T\s]+(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?)?/,
   );
-  const classDateM = explicitMetaBlocks
+  const dtLooseInBlocks = allMetaBlocksText.match(
+    /(?:日\s*期|时\s*间)\s*[:：]\s*(?:<\/?[^>]*>\s*)*(20\d{2})[-/年.](\d{1,2})[-/月.](\d{1,2})日?(?:[T\s]+(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?)?/,
+  );
+  const classDateM = specificMetaBlocks
     .join("\n")
-    .match(/(20\d{2})[-/年.](\d{1,2})[-/月.](\d{1,2})日?\s*(?:(\d{1,2})[:：](\d{2}))?/);
-  const anyM = metaScope.match(/(20\d{2})[-/年.](\d{1,2})[-/月.](\d{1,2})/);
-  const src = dtM ?? classDateM ?? anyM;
+    .match(
+      /(20\d{2})[-/年.](\d{1,2})[-/月.](\d{1,2})日?(?:[T\s]+(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?)?/,
+    );
+  const src = metaTagDate ?? dtStrictInMeta ?? dtLooseInBlocks ?? classDateM;
   const rawPubYmd = src
-    ? `${src[1]}-${String(src[2]).padStart(2, "0")}-${String(src[3]).padStart(2, "0")}`
+    ? formatYmd(Number(src[1]), Number(src[2]), Number(src[3]))
     : null;
-  const rawPubClock = (dtM ?? classDateM)?.[4]
-    ? `T${String((dtM ?? classDateM)![4]).padStart(2, "0")}:${(dtM ?? classDateM)![5]}:00`
-    : "";
+  const rawPubClock =
+    src?.[4] !== undefined && Number(src[4]) <= 23 && Number(src[5]) <= 59
+      ? `T${String(src[4]).padStart(2, "0")}:${src[5]}:${src[6] ? String(src[6]).padStart(2, "0") : "00"}`
+      : "";
   // 拦截落在未来的误解析发布日期
   const publishedAt =
     rawPubYmd && rawPubYmd <= todayYmd ? `${rawPubYmd}${rawPubClock}` : null;

@@ -18,7 +18,9 @@ import {
   normalizeUrl,
   toneOf,
   type CrawledNotice,
+  type PublishedAtSource,
 } from "./engine";
+import { epochMsToCstIso, normalizeCstIso } from "@/lib/format";
 import { decodeText, findBalancedTagClose, parseHtmlTable } from "./parse";
 import { mirrorMedia } from "./media";
 import { downloadAndParseAttachments } from "./attachments";
@@ -462,8 +464,11 @@ export interface WempArticle {
   url?: string;
   description?: string;
   publish_time?: number | string;
+  create_time?: number | string;
   created_at?: string;
+  updated_at?: number | string;
   content?: string;
+  content_html?: string;
 }
 
 export async function wempListMps(): Promise<WempMp[]> {
@@ -622,20 +627,90 @@ export async function wempFetchArticleDetail(articleId: string): Promise<WempArt
   );
 }
 
-function parsePublishIso(raw: number | string | undefined): string {
-  if (typeof raw === "number" && raw > 0) {
+export function parsePublishIso(raw: number | string | undefined): string | null {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
     const ms = raw < 1e12 ? raw * 1000 : raw;
-    return new Date(ms).toISOString();
+    return epochMsToCstIso(ms);
   }
   if (typeof raw === "string" && raw.trim()) {
-    if (/^\d+$/.test(raw.trim())) {
-      const n = Number(raw.trim());
-      return new Date(n < 1e12 ? n * 1000 : n).toISOString();
+    const trimmed = raw.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const n = Number(trimmed);
+      if (n > 0) return epochMsToCstIso(n < 1e12 ? n * 1000 : n);
+      return null;
     }
-    const d = new Date(raw);
-    if (!Number.isNaN(d.getTime())) return d.toISOString();
+    const cstNorm = normalizeCstIso(trimmed);
+    if (cstNorm) return cstNorm;
+    const ms = Date.parse(trimmed);
+    if (!Number.isNaN(ms)) return epochMsToCstIso(ms);
   }
-  return new Date().toISOString();
+  return null;
+}
+
+const WX_PAGE_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+
+/** 从微信公众号原文 HTML 提取真实推送时间戳（var ct / create_time / ori_create_time / #publish_time） */
+export function extractWechatPublishIsoFromHtml(html: string): string | null {
+  if (!html) return null;
+  const epochPatterns = [
+    /\bvar\s+ct\s*=\s*["'](\d{9,11})["']/,
+    /\bcreate_time\s*:\s*(?:JsDecode\(\s*)?["'](\d{9,11})["']/,
+    /\bori_create_time\s*:\s*["']?(\d{9,11})["']?/,
+  ];
+  const nowLimit = Date.now() + 3600_000;
+  for (const re of epochPatterns) {
+    const m = html.match(re);
+    if (!m) continue;
+    const sec = Number(m[1]);
+    if (sec >= 1325376000 && sec * 1000 <= nowLimit) {
+      return epochMsToCstIso(sec * 1000);
+    }
+  }
+  const pubText = html.match(
+    /\bid=["']publish_time["'][^>]*>\s*(20\d{2}[-/年.]\d{1,2}[-/月.]\d{1,2}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?)/,
+  )?.[1];
+  if (pubText) {
+    const norm = normalizeCstIso(pubText);
+    if (norm) return norm;
+  }
+  return null;
+}
+
+/** 直接请求微信文章短链页面，获取微信官方真实发布时间（绕开 we-mp-rss weread_mp 写入采集时间的问题） */
+export async function fetchWechatRealPublishTime(
+  articleUrl: string,
+  timeoutMs = 10000,
+): Promise<string | null> {
+  const clean = normalizeUrl(articleUrl);
+  let hostname = "";
+  try {
+    hostname = new URL(clean).hostname;
+  } catch {
+    return null;
+  }
+  if (hostname !== "mp.weixin.qq.com") return null;
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(clean, {
+      headers: {
+        "User-Agent": WX_PAGE_UA,
+        Accept: "text/html,application/xhtml+xml,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9",
+      },
+      signal: ctrl.signal,
+      redirect: "follow",
+    });
+    if (!res.ok) return null;
+    const html = await res.text();
+    return extractWechatPublishIsoFromHtml(html);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function resolveAccountMeta(
@@ -695,11 +770,15 @@ export async function crawlWechatWemp(
     mirrorImages = true,
     parseAttachments = true,
     syncBeforePull = false,
+    knownWechatTimes,
+    resolveRealTime = true,
   }: {
     limit?: number;
     mirrorImages?: boolean;
     parseAttachments?: boolean;
     syncBeforePull?: boolean;
+    knownWechatTimes?: Map<string, { publishedAt: string; publishedAtSource?: PublishedAtSource }>;
+    resolveRealTime?: boolean;
   } = {},
 ): Promise<{
   notices: CrawledNotice[];
@@ -757,7 +836,32 @@ export async function crawlWechatWemp(
         }
       }
 
-      const publishedAt = parsePublishIso(art.publish_time ?? art.created_at);
+      let publishedAt: string | null = null;
+      let publishedAtSource: PublishedAtSource = "wemp_fallback";
+      const knownTime = knownWechatTimes?.get(canonKey);
+      if (knownTime?.publishedAtSource === "wechat_ct" && knownTime.publishedAt) {
+        publishedAt = knownTime.publishedAt;
+        publishedAtSource = "wechat_ct";
+      } else {
+        const htmlCt = extractWechatPublishIsoFromHtml(art.content_html ?? art.content ?? "");
+        if (htmlCt) {
+          publishedAt = htmlCt;
+          publishedAtSource = "wechat_ct";
+        } else if (resolveRealTime) {
+          await new Promise((r) => setTimeout(r, 200));
+          const liveCt = await fetchWechatRealPublishTime(articleUrl);
+          if (liveCt) {
+            publishedAt = liveCt;
+            publishedAtSource = "wechat_ct";
+          }
+        }
+      }
+      if (!publishedAt) {
+        publishedAt =
+          parsePublishIso(art.publish_time ?? art.created_at) ?? epochMsToCstIso(Date.now());
+        publishedAtSource = "wemp_fallback";
+      }
+
       const parsed = await parseWechatHtmlToBlocks(art.content ?? "", articleUrl, {
         mirrorImages,
         parseAttachments,
@@ -798,6 +902,7 @@ export async function crawlWechatWemp(
         category,
         tone: toneOf(category),
         publishedAt,
+        publishedAtSource,
         startsAt: sched.startsAt,
         endsAt: null,
         venue: sched.venue,
@@ -808,6 +913,7 @@ export async function crawlWechatWemp(
         blocks: parsed.blocks.length > 0 ? parsed.blocks : undefined,
         attachments: parsed.attachments.length > 0 ? parsed.attachments : undefined,
         isNew: false,
+        firstSeen: new Date().toISOString(),
         fetchedAt: new Date().toISOString(),
       });
     } catch (e) {

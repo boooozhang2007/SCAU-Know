@@ -3126,6 +3126,84 @@ dialog.modal-dialog[open]:where(:not([data-closing]))::backdrop {
 .guestbook-reply strong {
   color: var(--primary);
 }
+.msg-honeypot {
+  position: absolute;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+.msg-error {
+  padding: 8px 11px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--rose-ink, #be123c) 30%, transparent);
+  background: color-mix(in srgb, var(--rose-soft, #ffe4e6) 60%, transparent);
+  font-size: 12.5px;
+  color: var(--rose-ink, #be123c);
+}
+.msg-service-hint {
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--border);
+  background: var(--section-bg);
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: var(--muted-foreground);
+}
+.msg-turnstile {
+  min-height: 65px;
+}
+.guestbook-load-more {
+  display: flex;
+  justify-content: center;
+  margin-top: 12px;
+}
+.admin-gb-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 12px 0;
+}
+.admin-gb-card {
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--card);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.admin-gb-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.admin-gb-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.admin-gb-controls select {
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--background);
+  font-size: 12.5px;
+}
+.admin-gb-reply {
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--background);
+  font-size: 13px;
+  resize: vertical;
+}
 
 /* 移动端常用功能弹窗 */
 .mobile-menu-grid {

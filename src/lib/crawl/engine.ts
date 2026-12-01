@@ -22,6 +22,14 @@ import {
 import { downloadAndParseAttachments } from "./attachments";
 import { mirrorMedia } from "./media";
 
+export type PublishedAtSource =
+  | "wechat_ct"
+  | "page_explicit"
+  | "list_date"
+  | "url_date"
+  | "wemp_fallback"
+  | "crawl_fallback";
+
 export interface CrawledNotice {
   /** 稳定主键：来源 id + 文章 id */
   id: string;
@@ -33,6 +41,8 @@ export interface CrawledNotice {
   tone: string;
   /** ISO 8601 带 +08:00 */
   publishedAt: string;
+  /** 发布时间提取来源可信度标识 */
+  publishedAtSource?: PublishedAtSource;
   startsAt: string | null;
   endsAt: string | null;
   venue: string | null;
@@ -586,16 +596,25 @@ export async function crawlSource(
       const urlDate = clampValidDate(dateFromUrl(item.url));
       const listDate = clampValidDate(item.date) ?? urlDate;
       const pageDate = clampValidDate(detail.publishedAt ?? null);
-      const publishedAt =
-        pageDate && pageDate.includes("T")
-          ? pageDate
-          : listDate ?? pageDate ?? todayYmd;
+      let publishedAt: string;
+      let publishedAtSource: PublishedAtSource;
+      if (pageDate) {
+        publishedAt = pageDate;
+        publishedAtSource = "page_explicit";
+      } else if (clampValidDate(item.date)) {
+        publishedAt = clampValidDate(item.date)!;
+        publishedAtSource = "list_date";
+      } else if (urlDate) {
+        publishedAt = urlDate;
+        publishedAtSource = "url_date";
+      } else {
+        publishedAt = todayYmd;
+        publishedAtSource = "crawl_fallback";
+      }
 
       let iso: string;
       if (/^\d{4}-\d{2}-\d{2}$/.test(publishedAt)) {
-        // 当天首次发现且页面无精确时分的官网通知，记录发现时的北京时间时分，避免被 00:00 压在当天公众号后面；
-        // 往日纯日期继续保持 00:00:00+08:00，不伪造历史时刻。
-        iso = publishedAt === todayYmd ? nowCstIso() : `${publishedAt}T00:00:00+08:00`;
+        iso = `${publishedAt}T00:00:00+08:00`;
       } else if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(publishedAt)) {
         iso = `${publishedAt.length === 16 ? `${publishedAt}:00` : publishedAt}+08:00`;
       } else {
@@ -615,6 +634,7 @@ export async function crawlSource(
         category,
         tone: toneOf(category),
         publishedAt: iso,
+        publishedAtSource,
         startsAt: detail.startsAt,
         endsAt: null,
         venue: detail.venue,
@@ -661,15 +681,6 @@ export async function crawlSource(
       },
     };
   }
-}
-
-function nowCstIso(now = new Date()): string {
-  const shifted = new Date(now.getTime() + 8 * 3600 * 1000);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return (
-    `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}` +
-    `T${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())}+08:00`
-  );
 }
 
 function hash(s: string): string {

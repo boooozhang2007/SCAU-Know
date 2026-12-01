@@ -24,7 +24,7 @@ function copyFiltered(src, dest) {
   const stat = fs.statSync(src);
   if (stat.isDirectory()) {
     const name = path.basename(src);
-    if (["node_modules", ".next", "out", ".static-build", ".git"].includes(name)) {
+    if (["node_modules", ".next", "out", ".static-build", ".git", "workers"].includes(name)) {
       return;
     }
     const rel = path.relative(ROOT, src).replace(/\\/g, "/");

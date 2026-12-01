@@ -91,7 +91,7 @@ async function main() {
   const { readNotices, writeNotices } = await import("../src/lib/crawl/store.ts");
   const { fetchPage, hydrateNoticeDetail } = await import("../src/lib/crawl/engine.ts");
   const { mirrorMedia } = await import("../src/lib/crawl/media.ts");
-  const { extractArticle, isAttachmentOnlyText, titleMatches } = await import(
+  const { extractArticle, isAttachmentOnlyText, titleMatches, todayCstYmd } = await import(
     "../src/lib/crawl/parse.ts"
   );
   const { enrichNotice } = await import("../src/lib/ai/enrich.ts");
@@ -342,6 +342,22 @@ async function main() {
       if (detail.registration && !n.registration) {
         n.registration = true;
         changed = true;
+      }
+
+      if (detail.publishedAt) {
+        const todayYmd = todayCstYmd();
+        const rawPub = detail.publishedAt;
+        const ymd = rawPub.slice(0, 10);
+        if (/^\d{4}-\d{2}-\d{2}$/.test(ymd) && ymd <= todayYmd) {
+          const nextIso = /^\d{4}-\d{2}-\d{2}$/.test(rawPub)
+            ? `${rawPub}T00:00:00+08:00`
+            : `${rawPub.length === 16 ? `${rawPub}:00` : rawPub}+08:00`;
+          if (n.publishedAt !== nextIso || n.publishedAtSource !== "page_explicit") {
+            n.publishedAt = nextIso;
+            n.publishedAtSource = "page_explicit";
+            changed = true;
+          }
+        }
       }
 
       if (changed) {

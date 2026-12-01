@@ -16,6 +16,7 @@
     "export:seed": "tsx scripts/export-seed.mjs",
     "optimize:thumbs": "node scripts/optimize-thumbs.mjs",
     "reparse:attachments": "tsx scripts/reparse-attachments.mjs",
+    "fix:dates": "tsx scripts/fix-published-dates.mjs",
     "build:static": "node scripts/build-static.mjs",
     "publish:static": "tsx scripts/publish-static.mjs"
   },

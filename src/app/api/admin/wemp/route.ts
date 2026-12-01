@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { verifyAdminRequest } from "@/lib/admin-auth";
+import { canonicalNoticeKey } from "@/lib/crawl/engine";
 import { CRAWL_SOURCES } from "@/lib/crawl/sources";
 import {
   crawlWechatWemp,
@@ -199,10 +200,20 @@ export async function POST(req: Request) {
 
       case "pull_to_site": {
         const sourceMap = new Map(CRAWL_SOURCES.map((s) => [s.id, s]));
+        const existingStored = await readNotices();
+        const knownWechatTimes = new Map(
+          existingStored
+            .filter((x) => x.url && x.publishedAtSource === "wechat_ct" && x.publishedAt)
+            .map((x) => [
+              canonicalNoticeKey(x.url),
+              { publishedAt: x.publishedAt, publishedAtSource: x.publishedAtSource },
+            ]),
+        );
         const wx = await crawlWechatWemp(sourceMap, {
           limit: 80,
           mirrorImages: true,
           parseAttachments: true,
+          knownWechatTimes,
         });
         const { total, added, newItems } = await mergeNotices(wx.notices);
         if (newItems.length > 0) {

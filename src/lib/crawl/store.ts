@@ -94,6 +94,19 @@ function todayCstYmdStore(): string {
   return `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}`;
 }
 
+const TIME_SOURCE_RANK: Record<string, number> = {
+  wechat_ct: 5,
+  page_explicit: 4,
+  list_date: 3,
+  url_date: 2,
+  wemp_fallback: 1,
+  crawl_fallback: 0,
+};
+
+function timeSourceRank(src?: string): number {
+  return src && src in TIME_SOURCE_RANK ? TIME_SOURCE_RANK[src] : 1;
+}
+
 /** 合并字段：新抓条目更新或补齐封面/正文块/附件/AI 元数据 */
 function mergeRecord(prev: CrawledNotice | undefined, next: CrawledNotice): CrawledNotice {
   if (!prev) return next;
@@ -104,15 +117,24 @@ function mergeRecord(prev: CrawledNotice | undefined, next: CrawledNotice): Craw
   const prevFuture = !prevDt || prevDt.ymd > todayYmd;
   const nextValid = Boolean(nextDt && nextDt.ymd <= todayYmd);
   const sameDay = Boolean(prevDt && nextDt && prevDt.ymd === nextDt.ymd);
+  const prevRank = timeSourceRank(prev.publishedAtSource);
+  const nextRank = timeSourceRank(next.publishedAtSource);
 
-  // 若旧时间戳为未来日期脏数据且新时间戳合法，强制修正为新时间戳；
-  // 同日重抓且旧记录已带精确时分时保留原时间，避免重复刷新排序；
-  // 只有旧记录为 00:00 且新记录带精确时分，或新记录日期严格更新且非未来时采用新时间戳。
+  // 1) 旧时间戳无效或落在未来 → 只要新时间戳合法立即修复
+  // 2) 新时间来源可信度严格更高（如微信原文 ct / 详情页显式发布时间覆盖旧占位时间）→ 即使更早也覆盖
+  // 3) 同等可信度且同日 → 仅在旧记录为 00:00 而新记录有精确时分时升级，不伪造更晚日期
   const useNextTime =
     (prevFuture && nextValid) ||
-    (nextValid && sameDay && !prevDt!.hasClock && Boolean(nextDt?.hasClock)) ||
-    (nextValid && Boolean(prevDt) && nextDt!.ymd > prevDt!.ymd);
+    (nextValid && nextRank > prevRank) ||
+    (nextValid &&
+      nextRank === prevRank &&
+      sameDay &&
+      !prevDt!.hasClock &&
+      Boolean(nextDt?.hasClock));
   const resolvedPublishedAt = useNextTime ? next.publishedAt : prev.publishedAt;
+  const resolvedPublishedAtSource = useNextTime
+    ? (next.publishedAtSource ?? prev.publishedAtSource)
+    : prev.publishedAtSource;
   const prevParaEmptyOrAtt =
     !prev.paragraphs?.length || prev.paragraphs.every(isAttachmentOnlyText);
   const nextParaMeaningful =
@@ -167,8 +189,8 @@ function mergeRecord(prev: CrawledNotice | undefined, next: CrawledNotice): Craw
 
   return {
     ...prev,
-    ...(useNextTime ? next : {}),
     publishedAt: resolvedPublishedAt,
+    ...(resolvedPublishedAtSource ? { publishedAtSource: resolvedPublishedAtSource } : {}),
     cover: mergedCover,
     blocks: mergedBlocks,
     paragraphs: useNextParas ? next.paragraphs : prev.paragraphs,
@@ -206,13 +228,10 @@ export async function mergeNotices(
     const prev = map.get(key);
     const merged = mergeRecord(prev, n);
     map.set(key, merged);
-    const prevTimeValid = Boolean(prev && cstYmdAndHasClock(prev.publishedAt));
-    const prevYmd = prev ? cstYmdAndHasClock(prev.publishedAt)?.ymd : undefined;
-    const nextYmd = cstYmdAndHasClock(n.publishedAt)?.ymd;
     if (!prev) {
       added++;
       newItems.push(merged);
-    } else if (!prevTimeValid || (prevYmd && nextYmd && nextYmd > prevYmd)) {
+    } else if (merged.publishedAt !== prev.publishedAt) {
       added++;
     }
   }

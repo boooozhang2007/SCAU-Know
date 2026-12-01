@@ -57,7 +57,7 @@ export function normalizeCstIso(raw?: string | null): string | null {
 
   // 2) 无时区日期时间（按北京时间解释）
   const localDt = s.match(
-    /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:[（(][^)）]{0,10}[)）])?[T\s]+(上午|下午|晚上|晚|中午|凌晨)?\s*(\d{1,2})[:：点时](\d{2})(?:[:：](\d{2}))?$/,
+    /^(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:[（(][^)）]{0,10}[)）])?[T\s]+(上午|下午|晚上|晚|中午|凌晨)?\s*(\d{1,2})[:：点时](\d{2})(?:[:：](\d{2}))?(?:\.\d+)?$/,
   );
   if (localDt) {
     const y = Number(localDt[1]);
@@ -132,6 +132,14 @@ export function sanitizeEventRange(
   }
 
   return { startsAt, endsAt };
+}
+
+export function epochMsToCstIso(ms: number): string {
+  const shifted = new Date(ms + TZ_OFFSET * 60 * 1000);
+  return (
+    `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}` +
+    `T${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}:${pad(shifted.getUTCSeconds())}+08:00`
+  );
 }
 
 export function safeParseTimestamp(iso?: string | null): number {
@@ -464,22 +472,40 @@ export function formatWeekRange(mondayKey: string, lang: "zh" | "en" = "zh"): st
   return `${a.date} — ${b.date}`;
 }
 
-/** 按发布时间倒序（单次预解析规范化时间戳 + 确定性兜底排序，避免 NaN 或同时间戳抖动）
+/** 按发布时间倒序（按 CST 自然日降序，同日内结合真实时分与官网首次入库时间排序）
  *
- * 官网条目只有日期没有时分（`publishedAt` 全为当天 00:00），只靠日期排序时
- * 同日几十条会按 id 字母序乱插，且公众号带时分的最新几条会把它们压到当天末尾。
- * 所以同日用 `firstSeen`（首次入库时间）倒序兜底——后抓到的排在前面，接近真实发布顺序。
+ * 官网条目只有日期没有时分（`publishedAt` 为当天 00:00:00+08:00），不伪造发布时钟；
+ * 同日内通过当日 `firstSeen` 与带真实发布时刻的公众号条目自然交织，并用文章 ID 倒序兜底。
  */
 export function sortByPublished(list: Notice[]): Notice[] {
   return list
-    .map((n) => ({
-      n,
-      ts: safeParseTimestamp(n.publishedAt),
-      seen: n.firstSeen ? safeParseTimestamp(n.firstSeen) : 0,
-    }))
+    .map((n) => {
+      const pubParts = toCstParts(n.publishedAt);
+      const dayNum = pubParts.y * 10000 + pubParts.m * 100 + pubParts.d;
+      const hasClock = !(pubParts.hh === 0 && pubParts.mm === 0);
+      const pubMs = safeParseTimestamp(n.publishedAt);
+      const seenMs = n.firstSeen ? safeParseTimestamp(n.firstSeen) : 0;
+      const seenSameDay = Boolean(
+        seenMs &&
+          (() => {
+            const sp = toCstParts(n.firstSeen!);
+            return sp.y * 10000 + sp.m * 100 + sp.d === dayNum;
+          })(),
+      );
+      const intraTs = hasClock ? pubMs : seenSameDay ? seenMs : pubMs;
+      const artId =
+        Number(
+          n.url?.match(/\/c\d+a(\d+)\/page\./i)?.[1] ??
+            n.url?.match(/[?&]id=(\d+)/i)?.[1] ??
+            0,
+        ) || 0;
+      return { n, dayNum, intraTs, artId, seenMs };
+    })
     .sort((a, b) => {
-      if (b.ts !== a.ts) return b.ts - a.ts;
-      if (b.seen !== a.seen) return b.seen - a.seen;
+      if (b.dayNum !== a.dayNum) return b.dayNum - a.dayNum;
+      if (b.intraTs !== a.intraTs) return b.intraTs - a.intraTs;
+      if (b.artId !== a.artId) return b.artId - a.artId;
+      if (b.seenMs !== a.seenMs) return b.seenMs - a.seenMs;
       return b.n.id.localeCompare(a.n.id);
     })
     .map((x) => x.n);

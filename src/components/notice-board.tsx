@@ -307,18 +307,12 @@ export function NoticeBoard({
     const sorted = sortByPublished(list);
     if (viewMode === "star-first" && starred.length > 0) {
       return sorted
-        .map((n) => ({
+        .map((n, idx) => ({
           n,
+          idx,
           star: isStarred(n.source) ? 1 : 0,
-          ts: safeParseTimestamp(n.publishedAt),
         }))
-        .sort((a, b) =>
-          b.star !== a.star
-            ? b.star - a.star
-            : b.ts !== a.ts
-              ? b.ts - a.ts
-              : b.n.id.localeCompare(a.n.id),
-        )
+        .sort((a, b) => (b.star !== a.star ? b.star - a.star : a.idx - b.idx))
         .map((x) => x.n);
     }
 

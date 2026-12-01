@@ -3,7 +3,13 @@
  */
 
 import { CRAWL_SOURCES, enabledSources, type CrawlSource } from "./sources";
-import { canonicalNoticeKey, runCrawl, type CrawlReport, type CrawledNotice } from "./engine";
+import {
+  canonicalNoticeKey,
+  runCrawl,
+  type CrawlReport,
+  type CrawledNotice,
+  type PublishedAtSource,
+} from "./engine";
 import { isAttachmentOnlyText, todayCstYmd } from "./parse";
 import { wechatMode, crawlWechatRss, crawlWechatWemp } from "./wechat";
 import { mergeNotices, readNotices, writeNotices, readState, writeState, saveReport } from "./store";
@@ -71,10 +77,24 @@ export async function runFullCrawl(opts: RunOptions = {}): Promise<RunResult> {
   };
   let seen: string[] = [];
 
+  const existingNotices = await readNotices();
+  const knownWechatTimes = new Map<
+    string,
+    { publishedAt: string; publishedAtSource?: PublishedAtSource }
+  >();
+  for (const n of existingNotices) {
+    if (!n.url) continue;
+    if (n.publishedAtSource === "wechat_ct" && n.publishedAt) {
+      knownWechatTimes.set(canonicalKeyOf(n.url), {
+        publishedAt: n.publishedAt,
+        publishedAtSource: n.publishedAtSource,
+      });
+    }
+  }
+
   if (sources.length > 0 && opts.only?.[0] !== "__wechat_only__") {
     const skipComplete = new Set<string>();
     if (!opts.forceRefetch) {
-      const existingNotices = await readNotices();
       const todayYmd = todayCstYmd();
       for (const n of existingNotices) {
         if (!n.url) continue;
@@ -145,6 +165,7 @@ export async function runFullCrawl(opts: RunOptions = {}): Promise<RunResult> {
           limit: 60,
           mirrorImages: opts.mirrorImages ?? true,
           parseAttachments: opts.parseAttachments ?? true,
+          knownWechatTimes,
         });
         allNotices.push(...wx.notices);
         wechat = { mode, count: wx.notices.length, errors: wx.errors };

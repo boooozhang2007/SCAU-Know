@@ -6,12 +6,17 @@ import {
   normalizeUrl,
   toneOf,
   type CrawledNotice,
+  type PublishedAtSource,
 } from "@/lib/crawl/engine";
 import {
   crawlWechatWemp,
+  extractWechatPublishIsoFromHtml,
+  fetchWechatRealPublishTime,
   getWempConfig,
+  parsePublishIso,
   parseWechatHtmlToBlocks,
 } from "@/lib/crawl/wechat";
+import { epochMsToCstIso } from "@/lib/format";
 import { mirrorMedia } from "@/lib/crawl/media";
 import { mergeNotices } from "@/lib/crawl/store";
 import { enrichNotice } from "@/lib/ai/enrich";
@@ -69,6 +74,19 @@ export async function POST(req: Request) {
         })
       : { blocks: [], paragraphs: [], firstImage: null, attachments: [] };
 
+    const liveCt =
+      extractWechatPublishIsoFromHtml(html) ??
+      (await fetchWechatRealPublishTime(cleanUrl));
+    const fallbackPub = parsePublishIso(
+      payload.publish_time as number | string | undefined,
+    );
+    const publishedAt = liveCt ?? fallbackPub ?? epochMsToCstIso(Date.now());
+    const publishedAtSource: PublishedAtSource = liveCt
+      ? "wechat_ct"
+      : fallbackPub
+        ? "wemp_fallback"
+        : "crawl_fallback";
+
     const summary = String(payload.description ?? payload.title).slice(0, 180);
     incoming.push({
       id: `wx_hook_${Buffer.from(canonicalNoticeKey(cleanUrl)).toString("hex").slice(0, 12)}`,
@@ -78,10 +96,8 @@ export async function POST(req: Request) {
       sourceId: matchedSrc?.id ?? "wx_hook",
       category,
       tone: toneOf(category),
-      publishedAt:
-        typeof payload.publish_time === "string" && payload.publish_time
-          ? new Date(payload.publish_time).toISOString()
-          : new Date().toISOString(),
+      publishedAt,
+      publishedAtSource,
       startsAt: null,
       endsAt: null,
       venue: null,

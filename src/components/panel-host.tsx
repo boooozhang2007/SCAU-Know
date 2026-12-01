@@ -15,6 +15,7 @@ import {
   LibraryBig,
   MessageCircle,
   MessageCirclePlus,
+  RefreshCw,
   Search,
   Send,
   Star,
@@ -23,11 +24,42 @@ import {
 } from "lucide-react";
 import { SITE } from "@/lib/site";
 import type { SourceRef } from "@/lib/types";
+import {
+  formatGuestbookTime,
+  type GuestMessage,
+  type GuestbookListResponse,
+} from "@/lib/guestbook";
 import { usePreferences } from "@/lib/preferences";
 import { LogoMark } from "./brand";
 import { ModalDialog } from "./dialog";
 
 const STATIC_MODE = process.env.NEXT_PUBLIC_STATIC_MODE === "1";
+const GUESTBOOK_API = (process.env.NEXT_PUBLIC_GUESTBOOK_API || "/api/guestbook").replace(
+  /\/+$/,
+  "",
+);
+const ENV_TURNSTILE_SITE_KEY = (
+  process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY || ""
+).trim();
+
+declare global {
+  interface Window {
+    turnstile?: {
+      render: (
+        el: HTMLElement,
+        opts: {
+          sitekey: string;
+          callback: (token: string) => void;
+          "expired-callback"?: () => void;
+          "error-callback"?: () => void;
+          theme?: "light" | "dark" | "auto";
+        },
+      ) => string;
+      reset: (widgetId?: string) => void;
+      remove: (widgetId: string) => void;
+    };
+  }
+}
 
 export type PanelKind = "info" | "sources" | "message" | "stats" | null;
 
@@ -43,17 +75,6 @@ export interface StatsData {
   noticeTotal: number;
   days: { label: string; value: number }[];
 }
-
-interface GuestMessage {
-  id: string;
-  author: string;
-  body: string;
-  createdAt: string;
-  status: "done" | "working" | "pending";
-  reply?: string;
-}
-
-const MSG_KEY = "scau-know-guestbook-v1";
 
 export function PanelHost({
   panel,
@@ -869,51 +890,191 @@ function MessagePanel({
 }) {
   const [nickname, setNickname] = useState("");
   const [body, setBody] = useState("");
-  const [justSubmitted, setJustSubmitted] = useState(false);
+  const [website, setWebsite] = useState("");
   const [messages, setMessages] = useState<GuestMessage[]>([]);
+  const [total, setTotal] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [serviceUnavailable, setServiceUnavailable] = useState(false);
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState(ENV_TURNSTILE_SITE_KEY);
+  const [turnstileToken, setTurnstileToken] = useState("");
+  const turnstileBoxRef = useRef<HTMLDivElement>(null);
+  const turnstileWidgetIdRef = useRef<string | null>(null);
+
+  const loadMessages = useCallback(
+    async (offset = 0, append = false) => {
+      if (append) setLoadingMore(true);
+      else setLoading(true);
+      setErrorMsg(null);
+
+      try {
+        const res = await fetch(`${GUESTBOOK_API}?limit=30&offset=${offset}`, {
+          cache: "no-store",
+        });
+        const text = await res.text();
+        let data: GuestbookListResponse;
+        try {
+          data = JSON.parse(text) as GuestbookListResponse;
+        } catch {
+          setServiceUnavailable(true);
+          return;
+        }
+        if (!res.ok || !data.ok) {
+          if (res.status === 404) {
+            setServiceUnavailable(true);
+            return;
+          }
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        setServiceUnavailable(false);
+        const list = Array.isArray(data.items) ? data.items : [];
+        setMessages((prev) => {
+          if (!append) return list;
+          const seen = new Set(prev.map((x) => x.id));
+          return [...prev, ...list.filter((x) => !seen.has(x.id))];
+        });
+        setTotal(typeof data.total === "number" ? data.total : list.length);
+        setHasMore(Boolean(data.hasMore));
+        if (data.turnstileSiteKey && !turnstileSiteKey) {
+          setTurnstileSiteKey(data.turnstileSiteKey);
+        }
+      } catch (e) {
+        setErrorMsg(
+          e instanceof Error
+            ? e.message
+            : en
+              ? "Failed to load messages."
+              : "加载留言失败，请稍后重试。",
+        );
+      } finally {
+        setLoading(false);
+        setLoadingMore(false);
+      }
+    },
+    [en, turnstileSiteKey],
+  );
 
   useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(MSG_KEY);
-      if (raw) {
-        const saved = JSON.parse(raw) as GuestMessage[];
-        if (Array.isArray(saved)) {
-          setMessages(saved.filter((m) => m && typeof m.id === "string" && !m.id.startsWith("seed-")));
-        }
-      }
-    } catch {
-      /* 忽略 */
-    }
-  }, []);
+    void loadMessages(0, false);
+  }, [loadMessages]);
 
-  const handleSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    const content = body.trim();
-    if (!content) return;
-
-    const now = new Date();
-    const pad = (n: number) => String(n).padStart(2, "0");
-    const stamp = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`;
-
-    const entry: GuestMessage = {
-      id: `user-${Date.now()}`,
-      author: nickname.trim() || (en ? "Anonymous SCAUer" : "匿名华农同学"),
-      body: content,
-      createdAt: stamp,
-      status: "pending",
+  useEffect(() => {
+    if (!turnstileSiteKey || serviceUnavailable) return;
+    let cancelled = false;
+    const mountWidget = () => {
+      if (cancelled || !turnstileBoxRef.current || !window.turnstile) return;
+      if (turnstileWidgetIdRef.current) return;
+      turnstileWidgetIdRef.current = window.turnstile.render(turnstileBoxRef.current, {
+        sitekey: turnstileSiteKey,
+        theme: "auto",
+        callback: (tok) => setTurnstileToken(tok),
+        "expired-callback": () => setTurnstileToken(""),
+        "error-callback": () => setTurnstileToken(""),
+      });
     };
 
-    const nextUser = [entry, ...messages];
-    setMessages(nextUser);
-    try {
-      window.localStorage.setItem(MSG_KEY, JSON.stringify(nextUser));
-    } catch {
-      /* 忽略 */
+    if (window.turnstile) {
+      mountWidget();
+    } else {
+      const existingScript = document.querySelector<HTMLScriptElement>(
+        'script[src*="challenges.cloudflare.com/turnstile"]',
+      );
+      if (existingScript) {
+        existingScript.addEventListener("load", mountWidget, { once: true });
+      } else {
+        const s = document.createElement("script");
+        s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+        s.async = true;
+        s.defer = true;
+        s.onload = mountWidget;
+        document.head.appendChild(s);
+      }
     }
 
-    setBody("");
-    setJustSubmitted(true);
-    setTimeout(() => setJustSubmitted(false), 2500);
+    return () => {
+      cancelled = true;
+      if (turnstileWidgetIdRef.current && window.turnstile) {
+        window.turnstile.remove(turnstileWidgetIdRef.current);
+        turnstileWidgetIdRef.current = null;
+      }
+    };
+  }, [turnstileSiteKey, serviceUnavailable]);
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const content = body.trim();
+    if (content.length < 2 || submitting) return;
+    if (turnstileSiteKey && !turnstileToken) {
+      setErrorMsg(en ? "Please complete the verification check." : "请先完成人机验证后再提交。");
+      return;
+    }
+
+    setSubmitting(true);
+    setErrorMsg(null);
+    setToast(null);
+
+    try {
+      const res = await fetch(GUESTBOOK_API, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          author: nickname.trim(),
+          body: content,
+          website,
+          ...(turnstileToken ? { turnstileToken } : {}),
+        }),
+      });
+      const text = await res.text();
+      let data: { ok?: boolean; item?: GuestMessage; moderated?: boolean; error?: string };
+      try {
+        data = JSON.parse(text) as typeof data;
+      } catch {
+        setServiceUnavailable(true);
+        setErrorMsg(
+          en
+            ? "Guestbook cloud function is not bound to this domain yet."
+            : "当前静态站尚未挂载留言云函数路由，请按 workers/guestbook/README.md 完成配置。",
+        );
+        return;
+      }
+      if (!res.ok || !data.ok || !data.item) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+
+      setBody("");
+      if (!data.moderated) {
+        setMessages((prev) => [data.item!, ...prev.filter((x) => x.id !== data.item!.id)]);
+        setTotal((t) => t + 1);
+      }
+      setToast(
+        data.moderated
+          ? en
+            ? "Submitted for review"
+            : "已提交，审核后公开展示"
+          : en
+            ? "Submitted"
+            : "已提交留言",
+      );
+      setTimeout(() => setToast(null), 3000);
+    } catch (e) {
+      setErrorMsg(
+        e instanceof Error
+          ? e.message
+          : en
+            ? "Submission failed. Please try again later."
+            : "提交失败，请稍后再试。",
+      );
+    } finally {
+      setSubmitting(false);
+      if (turnstileWidgetIdRef.current && window.turnstile) {
+        window.turnstile.reset(turnstileWidgetIdRef.current);
+        setTurnstileToken("");
+      }
+    }
   };
 
   const STATUS_TEXT: Record<GuestMessage["status"], { zh: string; en: string }> = {
@@ -952,7 +1113,15 @@ function MessagePanel({
             : "关于项目的问题、建议，或想补充华农的某个学院/公众号信息源，都欢迎在这里留言。"}
         </p>
 
-        <form className="msg-form-card" onSubmit={handleSubmit}>
+        {serviceUnavailable && (
+          <div className="msg-service-hint" role="note">
+            {en
+              ? "Guestbook cloud endpoint (/api/guestbook) is not mounted on this static deployment yet. Deploy workers/guestbook to enable public submissions."
+              : "当前静态站尚未挂载留言云函数（/api/guestbook）。按仓库 workers/guestbook/README.md 部署 Cloudflare Worker + D1 后即可在线收发留言。"}
+          </div>
+        )}
+
+        <form className="msg-form-card" onSubmit={(e) => void handleSubmit(e)}>
           <div className="msg-field">
             <label htmlFor="msg-nickname">{en ? "Nickname" : "昵称"}</label>
             <input
@@ -965,12 +1134,26 @@ function MessagePanel({
             />
           </div>
 
+          <div className="msg-honeypot" aria-hidden="true">
+            <label htmlFor="msg-website">Website</label>
+            <input
+              id="msg-website"
+              name="website"
+              type="text"
+              tabIndex={-1}
+              autoComplete="off"
+              value={website}
+              onChange={(e) => setWebsite(e.target.value)}
+            />
+          </div>
+
           <div className="msg-field">
             <label htmlFor="msg-body">{en ? "Message" : "留言内容"}</label>
             <textarea
               id="msg-body"
               rows={3}
               maxLength={800}
+              minLength={2}
               required
               value={body}
               onChange={(e) => setBody(e.target.value)}
@@ -982,23 +1165,41 @@ function MessagePanel({
             />
           </div>
 
+          {turnstileSiteKey && !serviceUnavailable && (
+            <div ref={turnstileBoxRef} className="msg-turnstile" />
+          )}
+
+          {errorMsg && (
+            <div className="msg-error" role="alert">
+              {errorMsg}
+            </div>
+          )}
+
           <div className="msg-form-footer">
             <span className="msg-counter">
               {body.length}/800
             </span>
             <div className="msg-submit-group">
-              {justSubmitted && (
+              {toast && (
                 <span className="msg-toast">
-                  <Check /> {en ? "Submitted" : "已记录留言"}
+                  <Check /> {toast}
                 </span>
               )}
               <button
                 type="submit"
                 className="primary-button"
-                disabled={!body.trim()}
+                disabled={submitting || body.trim().length < 2 || serviceUnavailable}
               >
                 <Send style={{ width: 14, height: 14 }} />
-                <span>{en ? "Submit" : "提交留言"}</span>
+                <span>
+                  {submitting
+                    ? en
+                      ? "Submitting..."
+                      : "提交中..."
+                    : en
+                      ? "Submit"
+                      : "提交留言"}
+                </span>
               </button>
             </div>
           </div>
@@ -1006,37 +1207,77 @@ function MessagePanel({
 
         <div className="guestbook-section">
           <div className="guestbook-head">
-            <strong>{en ? "Your Messages" : "留言记录"}</strong>
-            <span className="modal-count-pill">{messages.length}</span>
+            <strong>{en ? "Community Messages" : "公开留言"}</strong>
+            <span className="modal-count-pill">{total || messages.length}</span>
+            <button
+              type="button"
+              className="plain-button plain-button-sm"
+              style={{ marginLeft: "auto" }}
+              disabled={loading}
+              onClick={() => void loadMessages(0, false)}
+            >
+              <RefreshCw
+                className={loading ? "spin" : ""}
+                style={{ width: 13, height: 13 }}
+              />
+              <span>{en ? "Refresh" : "刷新"}</span>
+            </button>
           </div>
 
-          {messages.length === 0 ? (
+          {loading && messages.length === 0 ? (
+            <div className="sources-empty">
+              {en ? "Loading messages..." : "正在加载留言..."}
+            </div>
+          ) : messages.length === 0 ? (
             <div className="sources-empty">
               {en
                 ? "No messages yet. Share your feedback or suggest a SCAU source above."
-                : "暂无留言，欢迎在上方提交问题反馈或推荐华农学院/公众号信息源。"}
+                : "暂无公开留言，欢迎在上方提交问题反馈或推荐华农学院/公众号信息源。"}
             </div>
           ) : (
-            <ul className="guestbook-list">
-              {messages.map((m) => (
-                <li key={m.id} className="guestbook-item">
-                  <div className="guestbook-item-top">
-                    <span className="guestbook-author">{m.author}</span>
-                    <time className="guestbook-time">{m.createdAt}</time>
-                    <span className="guestbook-status" data-status={m.status}>
-                      {en ? STATUS_TEXT[m.status].en : STATUS_TEXT[m.status].zh}
-                    </span>
-                  </div>
-                  <p className="guestbook-body">{m.body}</p>
-                  {m.reply && (
-                    <p className="guestbook-reply">
-                      <strong>{en ? "Reply: " : "开发者回复："}</strong>
-                      {m.reply}
-                    </p>
-                  )}
-                </li>
-              ))}
-            </ul>
+            <>
+              <ul className="guestbook-list">
+                {messages.map((m) => (
+                  <li key={m.id} className="guestbook-item">
+                    <div className="guestbook-item-top">
+                      <span className="guestbook-author">{m.author}</span>
+                      <time className="guestbook-time">
+                        {formatGuestbookTime(m.createdAt)}
+                      </time>
+                      <span className="guestbook-status" data-status={m.status}>
+                        {en ? STATUS_TEXT[m.status].en : STATUS_TEXT[m.status].zh}
+                      </span>
+                    </div>
+                    <p className="guestbook-body">{m.body}</p>
+                    {m.reply && (
+                      <p className="guestbook-reply">
+                        <strong>{en ? "Reply: " : "开发者回复："}</strong>
+                        {m.reply}
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+
+              {hasMore && (
+                <div className="guestbook-load-more">
+                  <button
+                    type="button"
+                    className="plain-button plain-button-sm"
+                    disabled={loadingMore}
+                    onClick={() => void loadMessages(messages.length, true)}
+                  >
+                    {loadingMore
+                      ? en
+                        ? "Loading..."
+                        : "加载中..."
+                      : en
+                        ? "Load more"
+                        : "加载更多留言"}
+                  </button>
+                </div>
+              )}
+            </>
           )}
         </div>
       </div>

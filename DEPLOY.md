@@ -130,3 +130,13 @@ pipeline.sh
 ### 附件抓取
 
 部分校内附件站（如 `webplus.scau.edu.cn`）只走 IPv6，机房直连必然超时。做法是让 `attachment` 抓取直接失败并把 URL 落到 `data/attachment-remote.json`，由一台有 IPv6 的出口机代取后回传，本地只做解析写回，不在生产机上跑任何隧道/代理。
+
+---
+
+## 五、留言区云函数（Cloudflare Workers + D1）
+
+纯静态公网产物（`./out/`）不含服务端路由，留言区采用 **Cloudflare Workers + D1** 同域挂载：
+
+1. 按 [workers/guestbook/README.md](workers/guestbook/README.md) 创建 D1 数据库并执行 `schema.sql`，设置 `ADMIN_SECRET`（及可选 Turnstile / Webhook 提醒密钥）后运行 `npx wrangler deploy`。
+2. 在 Cloudflare 域名控制台为 `你的域名/api/guestbook*` 绑定该 Worker 路由（零跨域，R2 源站与 Pages 兜底站均可直接使用）。
+3. 在本地私有端 `.env.local` 配置 `GUESTBOOK_API_URL=https://你的域名` 后，即可在 `/admin` 的「留言管理」标签页直接审核、回复与更新状态。

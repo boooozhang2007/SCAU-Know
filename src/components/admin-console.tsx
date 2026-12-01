@@ -12,6 +12,7 @@ import {
   EyeOff,
   KeyRound,
   Link2,
+  MessageSquare,
   Play,
   Plus,
   RefreshCw,
@@ -23,6 +24,12 @@ import {
   Trash2,
   Zap,
 } from "lucide-react";
+import {
+  formatGuestbookTime,
+  type GuestMessage,
+  type GuestMessageStatus,
+  type GuestbookListResponse,
+} from "@/lib/guestbook";
 import {
   AI_PROVIDER_PRESETS,
   PRESET_MAP,
@@ -179,7 +186,7 @@ const CHANNEL_META: {
 ];
 
 export function AdminConsole() {
-  const [tab, setTab] = useState<"wemp" | "ai" | "alerts" | "ops">("wemp");
+  const [tab, setTab] = useState<"wemp" | "ai" | "alerts" | "guestbook" | "ops">("wemp");
   const [adminSecret, setAdminSecret] = useState("");
   const [banner, setBanner] = useState<{ ok: boolean; msg: string } | null>(null);
 
@@ -274,6 +281,17 @@ export function AdminConsole() {
   const [schedDraft, setSchedDraft] = useState<ScheduleConfig | null>(null);
   const [schedSaving, setSchedSaving] = useState(false);
 
+  // Tab Guestbook: 留言管理
+  const [gbMessages, setGbMessages] = useState<GuestMessage[]>([]);
+  const [gbMode, setGbMode] = useState<"remote" | "local">("local");
+  const [gbRemoteUrl, setGbRemoteUrl] = useState<string | undefined>(undefined);
+  const [gbLoading, setGbLoading] = useState(false);
+  const [gbFilter, setGbFilter] = useState<"all" | GuestMessageStatus | "hidden">("all");
+  const [gbDrafts, setGbDrafts] = useState<
+    Record<string, { status: GuestMessageStatus; reply: string; visible: boolean }>
+  >({});
+  const [gbSavingId, setGbSavingId] = useState<string | null>(null);
+
   const authHeaders = useCallback((): Record<string, string> => {
     const h: Record<string, string> = { "Content-Type": "application/json" };
     if (adminSecret.trim()) h["x-admin-secret"] = adminSecret.trim();
@@ -360,6 +378,41 @@ export function AdminConsole() {
     [authHeaders],
   );
 
+  const loadGuestbook = useCallback(async () => {
+    setGbLoading(true);
+    try {
+      const r = await fetch("/api/guestbook?all=1&limit=100", {
+        headers: authHeaders(),
+        cache: "no-store",
+      });
+      const j = (await r.json()) as GuestbookListResponse;
+      if (!r.ok || !j.ok) {
+        setBanner({ ok: false, msg: j.error || "加载留言失败" });
+        return;
+      }
+      const list = Array.isArray(j.items) ? j.items : [];
+      setGbMessages(list);
+      setGbMode(j.mode ?? "local");
+      setGbRemoteUrl(j.remoteUrl);
+      const nextDrafts: Record<
+        string,
+        { status: GuestMessageStatus; reply: string; visible: boolean }
+      > = {};
+      for (const m of list) {
+        nextDrafts[m.id] = {
+          status: m.status,
+          reply: m.reply ?? "",
+          visible: m.visible !== false,
+        };
+      }
+      setGbDrafts(nextDrafts);
+    } catch (e) {
+      setBanner({ ok: false, msg: e instanceof Error ? e.message : "加载留言失败" });
+    } finally {
+      setGbLoading(false);
+    }
+  }, [authHeaders]);
+
   useEffect(() => {
     void loadWemp();
     void loadAlerts();
@@ -367,6 +420,12 @@ export function AdminConsole() {
     void loadAiSettings();
     void loadSchedule(true);
   }, [loadWemp, loadAlerts, loadAiStats, loadAiSettings, loadSchedule]);
+
+  useEffect(() => {
+    if (tab === "guestbook") {
+      void loadGuestbook();
+    }
+  }, [tab, loadGuestbook]);
 
   // Tab 3 打开时每 15 秒轻量刷新一次定时调度实时状态
   useEffect(() => {
@@ -827,6 +886,16 @@ export function AdminConsole() {
         >
           <Bell />
           <span>监控规则与占位符提醒</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          className="admin-tab"
+          aria-selected={tab === "guestbook"}
+          onClick={() => setTab("guestbook")}
+        >
+          <MessageSquare />
+          <span>留言管理</span>
         </button>
         <button
           type="button"
@@ -1758,6 +1827,240 @@ export function AdminConsole() {
                 ))}
               </ul>
             )}
+          </section>
+        </div>
+      )}
+
+      {/* ── Tab Guestbook: 留言管理 ── */}
+      {tab === "guestbook" && (
+        <div className="admin-grid">
+          <section className="admin-card admin-card-full">
+            <div className="admin-card-head">
+              <h2>
+                <MessageSquare
+                  style={{ width: 16, height: 16, verticalAlign: -3, marginRight: 6 }}
+                />
+                留言管理（{gbMessages.length}）
+              </h2>
+              <button
+                type="button"
+                className="plain-button plain-button-sm"
+                disabled={gbLoading}
+                onClick={() => void loadGuestbook()}
+              >
+                <RefreshCw className={gbLoading ? "spin" : ""} />
+                <span>刷新留言</span>
+              </button>
+            </div>
+
+            <p className="admin-hint">
+              当前数据源：
+              <strong>
+                {gbMode === "remote"
+                  ? `云端 Cloudflare Worker (${gbRemoteUrl})`
+                  : "本地开发文件 data/guestbook.json（配置 GUESTBOOK_API_URL 后可直连线上 Worker）"}
+              </strong>
+            </p>
+
+            <div className="admin-gb-filters">
+              {(
+                [
+                  { key: "all", label: `全部 (${gbMessages.length})` },
+                  {
+                    key: "pending",
+                    label: `待查看 (${gbMessages.filter((m) => m.status === "pending").length})`,
+                  },
+                  {
+                    key: "working",
+                    label: `处理中 (${gbMessages.filter((m) => m.status === "working").length})`,
+                  },
+                  {
+                    key: "done",
+                    label: `已处理 (${gbMessages.filter((m) => m.status === "done").length})`,
+                  },
+                  {
+                    key: "hidden",
+                    label: `已隐藏 (${gbMessages.filter((m) => m.visible === false).length})`,
+                  },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.key}
+                  type="button"
+                  className={gbFilter === f.key ? "primary-button" : "plain-button plain-button-sm"}
+                  onClick={() => setGbFilter(f.key)}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+
+            {(() => {
+              const filtered = gbMessages.filter((m) => {
+                if (gbFilter === "all") return true;
+                if (gbFilter === "hidden") return m.visible === false;
+                return m.status === gbFilter;
+              });
+              if (filtered.length === 0) {
+                return <p className="admin-hint">当前筛选条件下暂无留言。</p>;
+              }
+              return (
+                <div className="guestbook-list">
+                  {filtered.map((m) => {
+                    const draft = gbDrafts[m.id] ?? {
+                      status: m.status,
+                      reply: m.reply ?? "",
+                      visible: m.visible !== false,
+                    };
+                    const busy = gbSavingId === m.id;
+                    return (
+                      <div key={m.id} className="admin-gb-card">
+                        <div className="admin-gb-meta">
+                          <strong>{m.author}</strong>
+                          <span className="guestbook-time">
+                            {formatGuestbookTime(m.createdAt)}
+                          </span>
+                          <span className="guestbook-status" data-status={m.status}>
+                            {m.status === "done"
+                              ? "已处理"
+                              : m.status === "working"
+                                ? "处理中"
+                                : "待查看"}
+                          </span>
+                          {m.visible === false && (
+                            <span className="guestbook-status">已隐藏</span>
+                          )}
+                        </div>
+
+                        <p className="guestbook-body">{m.body}</p>
+
+                        <textarea
+                          className="admin-gb-reply"
+                          rows={2}
+                          maxLength={1000}
+                          placeholder="填写开发者回复（留空则不显示回复）..."
+                          value={draft.reply}
+                          onChange={(e) =>
+                            setGbDrafts((prev) => ({
+                              ...prev,
+                              [m.id]: { ...draft, reply: e.target.value },
+                            }))
+                          }
+                        />
+
+                        <div className="admin-gb-controls">
+                          <select
+                            aria-label="处理状态"
+                            value={draft.status}
+                            onChange={(e) =>
+                              setGbDrafts((prev) => ({
+                                ...prev,
+                                [m.id]: {
+                                  ...draft,
+                                  status: e.target.value as GuestMessageStatus,
+                                },
+                              }))
+                            }
+                          >
+                            <option value="pending">待查看</option>
+                            <option value="working">处理中</option>
+                            <option value="done">已处理</option>
+                          </select>
+
+                          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5 }}>
+                            <input
+                              type="checkbox"
+                              checked={draft.visible}
+                              onChange={(e) =>
+                                setGbDrafts((prev) => ({
+                                  ...prev,
+                                  [m.id]: { ...draft, visible: e.target.checked },
+                                }))
+                              }
+                            />
+                            <span>公开展示</span>
+                          </label>
+
+                          <button
+                            type="button"
+                            className="primary-button"
+                            disabled={busy}
+                            onClick={async () => {
+                              setGbSavingId(m.id);
+                              setBanner(null);
+                              try {
+                                const r = await fetch(
+                                  `/api/guestbook/${encodeURIComponent(m.id)}`,
+                                  {
+                                    method: "PATCH",
+                                    headers: authHeaders(),
+                                    body: JSON.stringify({
+                                      status: draft.status,
+                                      reply: draft.reply.trim() || null,
+                                      visible: draft.visible,
+                                    }),
+                                  },
+                                );
+                                const j = (await r.json()) as {
+                                  ok?: boolean;
+                                  item?: GuestMessage;
+                                  error?: string;
+                                };
+                                if (!r.ok || !j.ok || !j.item) {
+                                  setBanner({ ok: false, msg: j.error || "保存失败" });
+                                } else {
+                                  setGbMessages((prev) =>
+                                    prev.map((x) => (x.id === m.id ? j.item! : x)),
+                                  );
+                                  setBanner({ ok: true, msg: "已保存留言状态与回复" });
+                                }
+                              } finally {
+                                setGbSavingId(null);
+                              }
+                            }}
+                          >
+                            <Save style={{ width: 13, height: 13 }} />
+                            <span>{busy ? "保存中..." : "保存状态与回复"}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            className="plain-button plain-button-sm"
+                            disabled={busy}
+                            onClick={async () => {
+                              if (!window.confirm("确认永久删除这条留言吗？")) return;
+                              setGbSavingId(m.id);
+                              setBanner(null);
+                              try {
+                                const r = await fetch(
+                                  `/api/guestbook/${encodeURIComponent(m.id)}`,
+                                  {
+                                    method: "DELETE",
+                                    headers: authHeaders(),
+                                  },
+                                );
+                                const j = (await r.json()) as { ok?: boolean; error?: string };
+                                if (!r.ok || !j.ok) {
+                                  setBanner({ ok: false, msg: j.error || "删除失败" });
+                                } else {
+                                  setGbMessages((prev) => prev.filter((x) => x.id !== m.id));
+                                  setBanner({ ok: true, msg: "已删除留言" });
+                                }
+                              } finally {
+                                setGbSavingId(null);
+                              }
+                            }}
+                          >
+                            <Trash2 style={{ width: 13, height: 13 }} />
+                            <span>删除</span>
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              );
+            })()}
           </section>
         </div>
       )}
