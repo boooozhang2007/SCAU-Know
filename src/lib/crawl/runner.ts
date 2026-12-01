@@ -195,11 +195,19 @@ export async function runFullCrawl(opts: RunOptions = {}): Promise<RunResult> {
     log(`正在对 ${newItems.length} 条新增通知执行结构化解析...`);
     const allStored = await readNotices();
     const byId = new Map(allStored.map((x) => [x.id, x]));
-    for (const item of newItems) {
-      const meta = await enrichNotice(item);
-      item.ai = meta;
-      const target = byId.get(item.id);
-      if (target) target.ai = meta;
+    // 并发 4 路：每条都是一次几十秒级的模型调用，串行跑 400 条会顶穿 systemd 超时
+    const ENRICH_CONCURRENCY = 4;
+    for (let i = 0; i < newItems.length; i += ENRICH_CONCURRENCY) {
+      const chunk = newItems.slice(i, i + ENRICH_CONCURRENCY);
+      const metas = await Promise.all(chunk.map((it) => enrichNotice(it).catch(() => null)));
+      chunk.forEach((item, j) => {
+        const meta = metas[j];
+        if (!meta) return;
+        item.ai = meta;
+        const target = byId.get(item.id);
+        if (target) target.ai = meta;
+      });
+      log(`  结构化解析进度 ${Math.min(i + chunk.length, newItems.length)}/${newItems.length}`);
     }
     await writeNotices(allStored);
   }
